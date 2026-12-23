@@ -17,7 +17,21 @@ function toast(msg, err) {
   $("#toast").append(p); setTimeout(() => p.remove(), err ? 7000 : 3500);
 }
 async function q(promise) { const { data, error } = await promise; if (error) throw new Error(error.message); return data; }
-const rpc = (fn, args) => q(db.rpc(fn, args));
+const CACHED = ["data_bounds", "summary", "compare", "timeline", "gate_pairs"];
+async function rpc(fn, args) {
+  if (CACHED.includes(fn)) {
+    const { data, error } = await db.rpc("cached", { p_fn: fn, p_args: args || {} });
+    if (!error) return data;
+    if (error.code !== "PGRST202") throw new Error(error.message);   // ยังไม่ได้รัน schema.sql ใหม่ = เรียกแบบเดิม
+  }
+  return q(db.rpc(fn, args));
+}
+let xlsxLoad;   // โหลดตัวอ่าน Excel เฉพาะตอนนำเข้า/ส่งออก
+const loadXlsx = () => xlsxLoad ||= new Promise((ok, fail) => {
+  const s = document.createElement("script"); s.src = "https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js";
+  s.onload = ok; s.onerror = () => { xlsxLoad = null; s.remove(); fail(new Error("โหลดตัวอ่าน Excel ไม่สำเร็จ")); };
+  document.head.append(s);
+});
 const filters = () => ({ p_from: S.from, p_to: S.to, p_terminal: S.terminal || null, p_client: S.client || null, p_type: S.type || null });
 
 function logo(code) {
@@ -58,9 +72,9 @@ const ICON = {
   compare: '<path d="M5 20V10M12 20V4M19 20v-7"/>',
   import: '<path d="M12 16V4m0 0-4 4m4-4 4 4M4 20h16"/>',
   edit: '<path d="M4 20l4-1L19 8l-3-3L5 16z"/>',
-  members: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-4 3-6 6-6s6 2 6 6M16 5a3 3 0 010 6M18 15c2 .7 3 2.5 3 5"/>'
+  members: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>'
 };
-const PAGES = { dashboard: ["แดชบอร์ด", pageDashboard], counters: ["เคาน์เตอร์", pageCounters], compare: ["เปรียบเทียบ", pageCompare], import: ["นำเข้า/ส่งออก", pageImport, 1], edit: ["แก้ไขข้อมูล", pageEdit, 1], members: ["สมาชิก", pageMembers] };
+const PAGES = { dashboard: ["แดชบอร์ด", pageDashboard], counters: ["เคาน์เตอร์", pageCounters], compare: ["เปรียบเทียบ", pageCompare], import: ["นำเข้า/ส่งออก", pageImport, 1], edit: ["แก้ไขข้อมูล", pageEdit, 1], members: ["ตั้งค่า", pageMembers] };
 
 function shell() {
   $("#app").innerHTML = `<div class="shell"><nav class="side" aria-label="เมนูหลัก"><div class="brand"><i></i>CUPPS Usage</div>
@@ -295,6 +309,8 @@ async function readFiles(files) {
     card.innerHTML = `<span class="spin"></span> กำลังอ่าน ${esc(f.name)}`; $("#queue").append(card);
     await new Promise(r => setTimeout(r, 30));
     try {
+      if (/^all[_ ]/i.test(f.name) || f.size > 8e6) { await readAllFile(f, card); continue; }   // ไฟล์รวม/ไฟล์ใหญ่
+      await loadXlsx();
       const wb = XLSX.read(await f.arrayBuffer());
       const p = Core.parseFile(f.name, XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: null, raw: true }));
       const table = p.kind === "session" ? "sessions" : "workstations";
@@ -318,6 +334,44 @@ async function readFiles(files) {
       };
     } catch (e) { card.innerHTML = `<b>${esc(f.name)}</b>: ${esc(e.message)}`; }
   }
+}
+// All_Session / All_WorkStation: แยกตามคอลัมน์ Month แล้วนำเข้าทีละเดือน (แทนที่เฉพาะเดือนที่อยู่ในไฟล์)
+async function readAllFile(f, card) {
+  const groups = {};
+  let cols = null, total = 0, noMonth = 0;
+  await streamXlsx(f, row => {
+    cols ||= Object.keys(row).filter(c => c !== "Month" && c !== "Session Station" && c !== "Is_Duplicate");
+    const month = String(row.Month ?? "");
+    if (!/^\d{4}-\d{2}$/.test(month)) { noMonth++; return; }
+    (groups[month] ||= []).push(cols.map(c => row[c]));       // เก็บเป็น array ประหยัดหน่วยความจำ
+    if (++total % 20000 === 0) card.innerHTML = `<span class="spin"></span> กำลังอ่าน ${esc(f.name)} · ${n0(total)} แถว`;
+  });
+  const months = Object.keys(groups).sort();
+  if (!months.length) throw new Error("ไม่พบคอลัมน์ Month (ใช้ได้กับไฟล์ All ที่สร้างจาก build.py หรือส่งออกจากแอป)");
+  const toObjects = m => groups[m].map(a => Object.fromEntries(cols.map((c, i) => [c, a[i]])));
+  const kind = Core.parseFile(f.name, toObjects(months[0]).slice(0, 1)).kind;
+  const table = kind === "session" ? "sessions" : "workstations";
+  const { count } = await db.from(table).select("id", { count: "exact", head: true }).gte("month", months[0]).lte("month", months[months.length - 1]);
+  card.innerHTML = `<header><h2>${esc(f.name)}</h2><span class="tag">${kind === "session" ? "Session" : "WorkStation"}</span></header>
+  <p>${n0(total)} แถว · ${months.length} เดือน (${months[0]} ถึง ${months[months.length - 1]})${noMonth ? ` · ข้าม ${n0(noMonth)} แถวที่ไม่มีเดือน` : ""}${count ? ` · <b style="color:var(--red)">จะแทนที่ข้อมูลเดิมของเดือนเหล่านี้ (ปัจจุบันมี ${n0(count)} แถวในช่วง)</b>` : ""}</p>
+  <progress max="${months.length}" value="0" style="width:100%"></progress> <button class="btn primary">นำเข้าทั้ง ${months.length} เดือน</button>`;
+  const btn = $("button", card), bar = $("progress", card);
+  $("#all").hidden = false;
+  let next = 0, done = 0;                                     // พลาดกลางทาง กดซ้ำจะทำต่อจากเดือนที่ค้าง
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      for (; next < months.length; next++) {
+        const m = months[next];
+        btn.textContent = `กำลังนำเข้า ${m} (${next + 1}/${months.length}) อย่าปิดหน้านี้`;
+        const p = Core.parseFile(f.name, toObjects(m));
+        done += await rpc("import_month", { p_kind: kind, p_month: m, p_rows: p.rows });
+        bar.value = next + 1; delete groups[m];
+      }
+      btn.textContent = `สำเร็จ ${n0(done)} แถว`; toast(`นำเข้า ${f.name} แล้ว`);
+      bounds = await rpc("data_bounds"); setMode(S.mode, bounds.max);
+    } catch (e) { btn.disabled = false; btn.textContent = `ลองต่อจาก ${months[next]}`; toast(e.message, true); }
+  };
 }
 async function fetchAll(table, from, to) {
   const out = [];
@@ -346,6 +400,7 @@ async function exportAll(table, from, to) {
       return Object.fromEntries(e);
     });
   }
+  await loadXlsx();
   const wb = XLSX.utils.book_new(), name = table === "sessions" ? "Session" : "WorkStation";
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), name);
   XLSX.writeFile(wb, `All_${name}.xlsx`, { compression: true });
@@ -418,11 +473,19 @@ async function pageMembers(el, id) {
   const list = me.role === "admin" ? await q(db.from("profiles").select("*").order("created_at")) : [];
   if (id !== seq) return;
   const R = { pending: "รออนุมัติ / ระงับ", member: "สมาชิก", admin: "แอดมิน" };
-  el.innerHTML = `<div class="head"><h1>สมาชิก</h1></div>
+  el.innerHTML = `<div class="head"><h1>ตั้งค่า</h1></div>
   <section class="card reveal"><h2>${esc(me.full_name || me.email)}</h2><p>${esc(me.email)} <span class="tag ${me.role}">${R[me.role]}</span></p>
+  <div class="bar" style="margin:0 0 12px"><div><label for="home">ท่าอากาศยานหลัก (แสดงเมื่อเปิดเว็บ)</label><select id="home"><option value="">ทุกท่า</option>${bounds.terminals.map(t => `<option value="${esc(t)}">${esc(t)} ${esc(TN[t] || "")}</option>`).join("")}</select></div></div>
   <form class="bar" id="pwf" style="margin:0"><div><label for="np">รหัสผ่านใหม่</label><input id="np" type="password" minlength="8" required autocomplete="new-password"></div><button class="btn">เปลี่ยนรหัสผ่าน</button><button type="button" class="btn" id="thm2">โหมดมืด/สว่าง</button><button type="button" class="btn danger" id="out2">ออกจากระบบ</button></form></section>
   ${me.role === "admin" ? `<section class="card reveal" style="margin-top:14px;--i:1"><header><h2>จัดการสมาชิก (${list.length})</h2><span>เลือก “รออนุมัติ / ระงับ” เพื่อปิดการเข้าถึง</span></header><div class="tw"><table><thead><tr><th>ชื่อ</th><th>อีเมล</th><th>สมัครเมื่อ</th><th>สิทธิ์</th></tr></thead><tbody>
   ${list.map(u => `<tr><td>${esc(u.full_name || "-")}</td><td>${esc(u.email)}</td><td>${esc(u.created_at.slice(0, 10))}</td><td>${u.id === me.id ? `<span class="tag admin">${R[u.role]} (คุณ)</span>` : `<select data-u="${u.id}" aria-label="สิทธิ์ของ ${esc(u.email)}">${Object.entries(R).map(([v, t]) => `<option value="${v}"${u.role === v ? " selected" : ""}>${t}</option>`).join("")}</select>`}</td></tr>`).join("")}</tbody></table></div></section>` : ""}`;
+  const home = $("#home");
+  db.auth.getSession().then(({ data }) => { home.value = data.session?.user.user_metadata?.default_terminal || ""; });
+  home.onchange = async () => {
+    const { error } = await db.auth.updateUser({ data: { default_terminal: home.value } });
+    if (!error) S.terminal = home.value;
+    toast(error ? error.message : "บันทึกท่าหลักแล้ว", !!error);
+  };
   $("#thm2").onclick = toggleTheme; $("#out2").onclick = logout;
   $("#pwf").onsubmit = async e => { e.preventDefault(); const { error } = await db.auth.updateUser({ password: $("#np").value }); toast(error ? error.message : "เปลี่ยนรหัสผ่านแล้ว", !!error); if (!error) e.target.reset(); };
   $$("[data-u]", el).forEach(s => s.onchange = async () => {
@@ -441,8 +504,9 @@ async function start() {
       $("#app").innerHTML = `<div class="auth"><div class="card"><h1>รอแอดมินอนุมัติ</h1><p>${esc(me.email)}</p><button class="btn primary" onclick="start()">ตรวจสอบอีกครั้ง</button><button class="btn" id="out">ออกจากระบบ</button></div></div>`;
       $("#out").onclick = logout; return;
     }
-    await loadAirlines();
-    bounds = await rpc("data_bounds");
+    [, bounds] = await Promise.all([loadAirlines(), rpc("data_bounds")]);
+    const home = session.user.user_metadata?.default_terminal || "";   // ท่าหลักของผู้ใช้คนนี้
+    S.terminal = bounds.terminals.includes(home) ? home : "";
     shell();
     if (!bounds.max) {
       bounds.max = bounds.min = iso(new Date());
