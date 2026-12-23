@@ -1,0 +1,470 @@
+/* global Core, Chart, XLSX, supabase, CONFIG */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const n0 = v => Math.round(v || 0).toLocaleString("en-US");
+const hm = m => `${Math.floor(m / 60).toLocaleString("en-US")}:${String(Math.round(m % 60)).padStart(2, "0")}`;
+const TN = { KBV: "กระบี่", UBP: "อุบลราชธานี", KKC: "ขอนแก่น", URT: "สุราษฎร์ธานี", NST: "นครศรีธรรมราช", TST: "ตรัง", PHS: "พิษณุโลก" };
+const iso = d => d.toISOString().slice(0, 10);
+const addDays = (s, n) => iso(new Date(Date.parse(s) + n * 864e5));
+const days = () => (Date.parse(S.to) - Date.parse(S.from)) / 864e5 + 1;
+
+let db, me, bounds, airlines = {}, charts = [], seq = 0;
+const S = { mode: "month", from: "", to: "", terminal: "", client: "", type: "", grain: "day" };
+
+function toast(msg, err) {
+  const p = document.createElement("p"); p.textContent = msg; if (err) p.className = "err";
+  $("#toast").append(p); setTimeout(() => p.remove(), err ? 7000 : 3500);
+}
+async function q(promise) { const { data, error } = await promise; if (error) throw new Error(error.message); return data; }
+const rpc = (fn, args) => q(db.rpc(fn, args));
+const filters = () => ({ p_from: S.from, p_to: S.to, p_terminal: S.terminal || null, p_client: S.client || null, p_type: S.type || null });
+
+function logo(code) {
+  const a = airlines[code] || {};
+  const src = a.logo_url || `https://images.kiwi.com/airlines/64/${encodeURIComponent(code || "")}.png`;
+  return `<span class="logo" style="--c:${esc(a.color || "#475569")}" title="${esc(code)} ${esc(a.name || "")}">${esc(code)}<img src="${esc(src)}" alt="" loading="lazy" onerror="this.remove()"></span>`;
+}
+const color = c => (airlines[c] && airlines[c].color) || "#475569";
+
+// ---------------------------------------------------------------- เข้าสู่ระบบ
+function authView(signup) {
+  $("#app").innerHTML = `<div class="auth">
+  <svg class="sky" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true"><path d="M-20 520 Q 400 60 1020 140"/><path d="M-20 580 Q 600 300 1020 420"/><circle r="6"/></svg>
+  <form class="card"><h1>CUPPS Usage</h1><p>${signup ? "สมัครสมาชิก (รอแอดมินอนุมัติ)" : "เข้าสู่ระบบสมาชิก"}</p>
+  ${signup ? '<div><label for="nm">ชื่อ-นามสกุล</label><input id="nm" required autocomplete="name"></div>' : ""}
+  <div><label for="em">อีเมล</label><input id="em" type="email" required autocomplete="email"></div>
+  <div><label for="pw">รหัสผ่าน (อย่างน้อย 8 ตัว)</label><input id="pw" type="password" required minlength="8" autocomplete="${signup ? "new-password" : "current-password"}"></div>
+  <button class="btn primary">${signup ? "สมัครสมาชิก" : "เข้าสู่ระบบ"}</button>
+  <button type="button" class="btn" id="sw">${signup ? "มีบัญชีแล้ว" : "สมัครสมาชิกใหม่"}</button></form></div>`;
+  $("#sw").onclick = () => authView(!signup);
+  $("form").onsubmit = async e => {
+    e.preventDefault();
+    const email = $("#em").value, password = $("#pw").value;
+    const { data, error } = signup
+      ? await db.auth.signUp({ email, password, options: { data: { full_name: $("#nm").value }, emailRedirectTo: location.href.split("#")[0] } })
+      : await db.auth.signInWithPassword({ email, password });
+    if (error) return toast(error.message, true);
+    if (signup && !data.session) { toast("สมัครแล้ว กรุณายืนยันอีเมล แล้วเข้าสู่ระบบ"); return authView(false); }
+    start();
+  };
+}
+const logout = async () => { await db.auth.signOut(); me = null; authView(); };
+
+// ---------------------------------------------------------------- โครงหน้า
+const ICON = {
+  dashboard: '<path d="M4 13h6V4H4zM14 20h6v-9h-6zM4 20h6v-3H4zM14 7h6V4h-6z"/>',
+  counters: '<path d="M3 6h10M3 12h16M8 18h13"/>',
+  compare: '<path d="M5 20V10M12 20V4M19 20v-7"/>',
+  import: '<path d="M12 16V4m0 0-4 4m4-4 4 4M4 20h16"/>',
+  edit: '<path d="M4 20l4-1L19 8l-3-3L5 16z"/>',
+  members: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-4 3-6 6-6s6 2 6 6M16 5a3 3 0 010 6M18 15c2 .7 3 2.5 3 5"/>'
+};
+const PAGES = { dashboard: ["แดชบอร์ด", pageDashboard], counters: ["เคาน์เตอร์", pageCounters], compare: ["เปรียบเทียบ", pageCompare], import: ["นำเข้า/ส่งออก", pageImport, 1], edit: ["แก้ไขข้อมูล", pageEdit, 1], members: ["สมาชิก", pageMembers] };
+
+function shell() {
+  $("#app").innerHTML = `<div class="shell"><nav class="side" aria-label="เมนูหลัก"><div class="brand"><i></i>CUPPS Usage</div>
+  ${Object.entries(PAGES).filter(([, p]) => !p[2] || me.role === "admin").map(([k, p]) => `<a href="#${k}" data-p="${k}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>${p[0]}</a>`).join("")}
+  <div class="me"><span>${esc(me.full_name || me.email)} · ${me.role === "admin" ? "แอดมิน" : "สมาชิก"}<br></span><button class="btn" id="thm">โหมดมืด/สว่าง</button><button class="btn" id="out">ออกจากระบบ</button></div></nav><main id="main"></main></div>`;
+  $("#out").onclick = logout;
+  $("#thm").onclick = toggleTheme;
+}
+function toggleTheme() {
+  const dark = (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")) === "dark";
+  document.documentElement.dataset.theme = dark ? "light" : "dark"; route();
+}
+
+async function route() {
+  if (!me || me.role === "pending") return;
+  let k = location.hash.slice(1); if (!PAGES[k] || (PAGES[k][2] && me.role !== "admin")) k = "dashboard";
+  $$(".side a").forEach(a => { a.classList.toggle("on", a.dataset.p === k); a.toggleAttribute("aria-current", a.dataset.p === k); });
+  charts.forEach(c => c.destroy()); charts = []; $("#tip").hidden = true;
+  const main = $("#main"); seq++;
+  main.innerHTML = '<div class="boot"><span class="spin"></span>กำลังโหลด…</div>';
+  try { await PAGES[k][1](main, seq); } catch (e) { main.innerHTML = `<div class="card empty">โหลดไม่สำเร็จ: ${esc(e.message)}<br><button class="btn" onclick="route()">ลองใหม่</button></div>`; }
+}
+
+// ---------------------------------------------------------------- ตัวกรองช่วงเวลา (วัน / ช่วงวัน / เดือน / ปี)
+function setMode(mode, ref = S.to && S.to < bounds.max ? S.to : bounds.max) {   // ไม่กระโดดไปวันที่ยังไม่มีข้อมูล
+  S.mode = mode;
+  if (mode === "day") S.from = S.to = ref;
+  if (mode === "range") { S.to = ref; S.from = addDays(ref, -6); }
+  if (mode === "month") { S.from = ref.slice(0, 7) + "-01"; S.to = iso(new Date(Date.UTC(+ref.slice(0, 4), +ref.slice(5, 7), 0))); }
+  if (mode === "year") { S.from = ref.slice(0, 4) + "-01-01"; S.to = ref.slice(0, 4) + "-12-31"; }
+  S.grain = mode === "day" ? "hour" : mode === "year" ? "month" : "day";
+}
+function filterBar(extra = "", terminalRequired = false) {
+  const opt = (list, val, label) => list.map(v => `<option value="${esc(v)}"${v === val ? " selected" : ""}>${esc(label(v))}</option>`).join("");
+  const years = [...new Set(bounds.months.map(m => m.slice(0, 4)))].sort();
+  const date = (id, label, v, type = "date") => `<div><label for="${id}">${label}</label><input id="${id}" type="${type}" value="${v}"></div>`;
+  return `<div class="bar"><div><label>ดูแบบ</label><div class="seg">${[["day", "วัน"], ["range", "ช่วงวัน"], ["month", "เดือน"], ["year", "ปี"]].map(([k, t]) => `<button data-mode="${k}" class="${S.mode === k ? "on" : ""}">${t}</button>`).join("")}</div></div>
+  ${S.mode === "day" ? date("from", "วันที่", S.from) : S.mode === "range" ? date("from", "ตั้งแต่", S.from) + date("to", "ถึง", S.to) : S.mode === "month" ? date("month", "เดือน", S.from.slice(0, 7), "month") : `<div><label for="year">ปี</label><select id="year">${opt(years, S.from.slice(0, 4), v => v)}</select></div>`}
+  <div><label for="terminal">ท่าอากาศยาน</label><select id="terminal">${terminalRequired ? "" : '<option value="">ทุกท่า</option>'}${opt(bounds.terminals, S.terminal, v => v + " " + (TN[v] || ""))}</select></div>${extra}</div>`;
+}
+const airTypeFilters = () => `<div><label for="client">สายการบิน</label><select id="client"><option value="">ทุกสายการบิน</option>${bounds.clients.map(c => `<option value="${esc(c)}"${c === S.client ? " selected" : ""}>${esc(c)} ${esc(airlines[c]?.name || "")}</option>`).join("")}</select></div>
+<div><label for="type">ประเภทเครื่อง</label><select id="type">${[["", "ทุกประเภท"], ["Check", "เช็คอิน"], ["Gate", "ประตู"]].map(([v, t]) => `<option value="${v}"${v === S.type ? " selected" : ""}>${t}</option>`).join("")}</select></div>`;
+function bindBar(el) {
+  $$("[data-mode]", el).forEach(b => b.onclick = () => { setMode(b.dataset.mode); route(); });
+  $$(".bar input,.bar select", el).forEach(i => i.onchange = () => {
+    if (!i.value && i.type) return;
+    if (i.id === "month") setMode("month", i.value + "-01");
+    else if (i.id === "year") setMode("year", i.value + "-01-01");
+    else if (i.id === "from") { S.from = i.value; if (S.mode === "day" || S.to < S.from) S.to = S.from; }
+    else if (i.id === "to") { S.to = i.value; if (S.from > S.to) S.from = S.to; }
+    else S[i.id] = i.value;
+    if (S.mode === "range") S.grain = days() > 62 ? "month" : days() === 1 ? "hour" : "day";
+    route();
+  });
+}
+
+function download(name, rows) {
+  const t = "\ufeff" + rows.map(r => r.map(c => { let v = String(c ?? ""); if (/^[=+\-@]/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; }).join(",")).join("\r\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([t], { type: "text/csv" })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function chart(canvas, type, labels, datasets, opts = {}) {
+  const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  Chart.defaults.color = css("--sub"); Chart.defaults.borderColor = css("--line"); Chart.defaults.font.family = '"IBM Plex Sans Thai",sans-serif';
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  charts.push(new Chart(canvas, { type, data: { labels, datasets }, options: { responsive: true, maintainAspectRatio: false, animation: still ? false : { duration: 800, easing: "easeOutQuart" }, interaction: { mode: "index", intersect: false }, plugins: { legend: { display: datasets.length > 1, position: "bottom" } }, scales: { x: { stacked: !!opts.stack, grid: { display: false } }, y: { stacked: !!opts.stack, beginAtZero: true } } } }));
+}
+function countUp(el) {
+  const to = +el.dataset.v, asTime = el.dataset.t, show = v => el.textContent = asTime ? hm(v) : n0(v);
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return show(to);
+  const t0 = performance.now();
+  (function step(t) { const p = Math.min(1, (t - t0) / 700); show(to * (1 - (1 - p) ** 3)); if (p < 1) requestAnimationFrame(step); })(t0);
+}
+
+// กลุ่ม (ZONE / GATE) ของแต่ละเครื่อง
+async function grouper() {
+  const partners = Core.pairGates(await rpc("gate_pairs", { p_from: S.from, p_to: S.to }));
+  return (station, terminal) => Core.groupOf(station, terminal, partners);
+}
+function groupStats(stations, group) {
+  const g = {};
+  for (const s of stations) {
+    const key = s.terminal + "|" + group(s.station, s.terminal);
+    const o = g[key] || (g[key] = { terminal: s.terminal, name: group(s.station, s.terminal), mins: 0, n: 0, tx: 0, st: [], clients: new Set() });
+    o.mins += s.mins; o.n += s.n; o.tx += s.bp + s.gate; o.st.push(s.station); s.clients.forEach(c => o.clients.add(c));
+  }
+  return Object.values(g).sort((a, b) => a.terminal.localeCompare(b.terminal) || a.name.localeCompare(b.name, "th", { numeric: true }));
+}
+const zoneCards = list => list.length ? `<div class="zones">${list.map((z, i) => `<div class="zone reveal" style="--i:${Math.min(i, 12)}"><b>${esc(z.terminal)} · ${esc(z.name)}</b><strong>${hm(z.mins)}</strong> ชม.
+<small>${z.st.length} เครื่อง · ${n0(z.n)} session · บัตร ${n0(z.tx)}</small><div class="logos">${[...z.clients].map(logo).join("")}</div></div>`).join("")}</div>` : '<p class="empty">ไม่มีข้อมูลในช่วงนี้</p>';
+
+// ---------------------------------------------------------------- แดชบอร์ด
+async function pageDashboard(el, id) {
+  const [d, group] = await Promise.all([rpc("summary", { ...filters(), p_grain: S.grain }), grouper()]);
+  if (id !== seq) return;
+  const T = d.total;
+  const delta = (k, o, label) => o[k] > 0 ? `<em><span class="${T[k] >= o[k] ? "up" : "dn"}">${T[k] >= o[k] ? "▲" : "▼"} ${Math.abs((T[k] / o[k] - 1) * 100).toFixed(1)}%</span> ${label}</em>` : "";
+  const kpi = [["bp", "บัตรขึ้นเครื่อง (เช็คอิน)"], ["gate", "ผ่านประตู"], ["bag", "ป้ายกระเป๋า"], ["n", "จำนวน Session"], ["mins", "เวลาใช้งาน (ชม.:นาที)", 1], ["ocr", "OCR อ่านเอกสาร"]];
+  const maxA = Math.max(1, ...d.airlines.map(a => a.mins));
+  const used = d.stations.map(s => ({ ...s, tx: s.bp + s.gate + s.bag }));
+  const idle = used.filter(s => !(s.tx + s.ocr + s.chars) && s.mins >= 600).sort((a, b) => b.mins - a.mins);
+  const table = list => `<div class="tw"><table><thead><tr><th>เครื่อง</th><th>กลุ่ม</th><th class="r">ชม.</th><th class="r">ธุรกรรม</th></tr></thead><tbody>${list.map(s => `<tr><td>${esc(s.station)}</td><td>${esc(group(s.station, s.terminal))}</td><td class="r">${hm(s.mins)}</td><td class="r">${n0(s.tx)}</td></tr>`).join("") || '<tr><td colspan="4" class="empty">ไม่มี</td></tr>'}</tbody></table></div>`;
+  const top = d.airlines[0], tt = d.terminals[0], tx = T.bp + T.gate;
+  const insight = !T.n ? "ไม่มีข้อมูลในช่วงที่เลือก" : [
+    tt && tx ? `ท่า ${tt.k} ${TN[tt.k] || ""} มีธุรกรรมสูงสุด ${Math.round((tt.bp + tt.gate) / tx * 100)}%` : "",
+    top ? `อันดับ 1 คือ ${airlines[top.k]?.name || top.k}` : "", idle.length ? `มี ${idle.length} เครื่องเปิดค้างเกิน 10 ชม. โดยไม่มีการใช้งาน` : ""].filter(Boolean).join(" · ");
+
+  el.innerHTML = `<div class="head"><div><h1>แดชบอร์ด</h1><small>${S.from}${S.to !== S.from ? " ถึง " + S.to : ""}</small></div><div><button class="btn" id="csv">ส่งออก CSV</button> <button class="btn" onclick="print()">พิมพ์ / PDF</button></div></div>
+  ${filterBar(airTypeFilters())}
+  <div class="kpis">${kpi.map(([k, t, time], i) => `<div class="kpi reveal" style="--i:${i}"><small>${t}</small><b data-v="${T[k]}"${time ? ' data-t="1"' : ""}></b>${delta(k, d.prev, "ช่วงก่อน")}${delta(k, d.yoy, "ปีก่อน")}</div>`).join("")}</div>
+  <p class="card reveal" style="--i:6">${esc(insight)}</p>
+  <div class="grid">
+   <section class="card full"><header><h2>แนวโน้ม</h2><div class="seg">${[["hour", "ชั่วโมง"], ["day", "วัน"], ["month", "เดือน"], ["year", "ปี"]].map(([k, t]) => `<button data-g="${k}" class="${S.grain === k ? "on" : ""}">${t}</button>`).join("")}</div></header><div class="chart"><canvas id="c1" aria-label="กราฟแนวโน้ม" role="img"></canvas></div></section>
+   <section class="card full"><header><h2>สรุปตาม ZONE / GATE</h2><span>KBV แยกโซน · UBP ตามผังเกต · ท่าอื่นจับคู่อัตโนมัติ</span></header>${zoneCards(groupStats(d.stations, group))}</section>
+   <section class="card"><header><h2>สายการบิน</h2><span>เวลาใช้งาน · ธุรกรรม</span></header>${d.airlines.slice(0, 12).map(a => `<div class="rank">${logo(a.k)}<span>${esc(airlines[a.k]?.name || a.k)}</span><div class="track"><i style="width:${a.mins / maxA * 100}%"></i></div><span>${hm(a.mins)} · ${n0(a.bp + a.gate)}</span></div>`).join("")}</section>
+   <section class="card"><header><h2>ท่าอากาศยาน</h2></header><div class="chart"><canvas id="c2" aria-label="กราฟตามท่าอากาศยาน" role="img"></canvas></div></section>
+   <section class="card full"><header><h2>ช่วงเวลาที่เริ่มใช้งาน</h2><span>จำนวน Session ตามชั่วโมง</span></header><div class="chart"><canvas id="c3" aria-label="กราฟรายชั่วโมง" role="img"></canvas></div></section>
+   <section class="card"><header><h2>10 เครื่องที่ใช้งานมากที่สุด</h2></header>${table([...used].sort((a, b) => b.tx - a.tx).slice(0, 10))}</section>
+   <section class="card"><header><h2>เชื่อมต่อแต่ไม่มีการใช้งาน</h2><span>10 ชม. ขึ้นไป</span></header>${table(idle.slice(0, 10))}</section>
+  </div>`;
+  bindBar(el); $$("[data-v]", el).forEach(countUp);
+  $$("[data-g]", el).forEach(b => b.onclick = () => { S.grain = b.dataset.g; route(); });
+  $("#csv").onclick = () => download(`summary_${S.from}_${S.to}.csv`, [["ช่วง", "Session", "นาที", "Boarding pass", "Gate", "Bag tag"], ...d.series.map(s => [s.k, s.n, s.mins, s.bp, s.gate, s.bag])]);
+  const ds = (label, data, c, extra) => ({ label, data, backgroundColor: c, borderColor: c, borderRadius: 4, ...extra });
+  chart($("#c1"), "bar", d.series.map(s => s.k), [ds("เช็คอิน", d.series.map(s => s.bp), "#1d5fe0"), ds("ผ่านประตู", d.series.map(s => s.gate), "#8a95a8"), ds("ป้ายกระเป๋า", d.series.map(s => s.bag), "#d92d3a", { type: "line", tension: .3 })]);
+  chart($("#c2"), "bar", d.terminals.map(t => t.k), [ds("เช็คอิน", d.terminals.map(t => t.bp), "#1d5fe0"), ds("ผ่านประตู", d.terminals.map(t => t.gate), "#8a95a8")], { stack: true });
+  const h = [...Array(24).keys()], at = (x, k) => d.hours.find(r => r.h === x)?.[k] || 0;
+  chart($("#c3"), "bar", h.map(x => String(x).padStart(2, "0") + ":00"), [ds("เครื่องเช็คอิน", h.map(x => at(x, "ci")), "#1d5fe0"), ds("เครื่องประตู", h.map(x => at(x, "gt")), "#38a3f5")]);
+}
+
+// ---------------------------------------------------------------- เคาน์เตอร์: ช่วงเวลาการใช้งาน
+async function pageCounters(el, id) {
+  if (!S.terminal) S.terminal = bounds.terminals.includes("KBV") ? "KBV" : bounds.terminals[0];
+  const gantt = days() <= 7;
+  const [d, group, rows] = await Promise.all([
+    rpc("summary", { p_from: S.from, p_to: S.to, p_terminal: S.terminal, p_grain: "day" }), grouper(),
+    gantt ? rpc("timeline", { p_from: S.from, p_to: S.to, p_terminal: S.terminal }) : []]);
+  if (id !== seq) return;
+  const t0 = Date.parse(S.from + "T00:00:00Z"), span = days() * 864e5;
+  const ms = s => Date.parse(s.replace(" ", "T").slice(0, 19) + "Z"), pct = t => Math.max(0, Math.min(100, (t - t0) / span * 100));
+  const byStation = {}; rows.forEach(r => (byStation[r.station] ||= []).push(r));
+  const clock = s => s.replace("T", " ").slice(5, 16);
+  const ticks = days() === 1 ? [...Array(13).keys()].map(i => [i / 12 * 100, String(i * 2).padStart(2, "0")]) : [...Array(days()).keys()].map(i => [(i + .5) / days() * 100, addDays(S.from, i).slice(5)]);
+  const lines = days() === 1 ? ticks.map(t => t[0]) : [...Array(days()).keys()].map(i => i / days() * 100);
+  // ตัดเวลาให้อยู่ในช่วงที่เลือก สำหรับผลรวมข้างแถว
+  const inRange = list => list.reduce((s, r) => s + Math.max(0, Math.min(ms(r.end_at), t0 + span) - Math.max(ms(r.start_at), t0)), 0) / 6e4;
+  const groups = groupStats(d.stations, group);
+  const stations = [...new Set([...d.stations.map(s => s.station), ...Object.keys(byStation)])];
+  const names = [...new Set(stations.map(s => group(s, S.terminal)))].sort((a, b) => a.localeCompare(b, "th", { numeric: true }));
+  let i = 0;
+  const bar = r => {
+    const left = pct(ms(r.start_at)), w = pct(ms(r.end_at)) - left;
+    const tip = `${r.client} ${airlines[r.client]?.name || ""}\n${clock(r.start_at)} → ${clock(r.end_at)} (${hm(r.dur_min)} ชม.)\nบัตร ${r.bp + r.gate} · กระเป๋า ${r.bag}`;
+    return `<button class="tl-bar" style="left:${left}%;width:${w}%;--c:${esc(color(r.client))}" data-tip="${esc(tip)}" aria-label="${esc(tip)}">${logo(r.client)}</button>`;
+  };
+  el.innerHTML = `<div class="head"><div><h1>เวลาใช้งานเคาน์เตอร์</h1><small>${esc(S.terminal)} ${TN[S.terminal] || ""} · ${S.from}${S.to !== S.from ? " ถึง " + S.to : ""}</small></div><button class="btn" id="csv">ส่งออก CSV</button></div>
+  ${filterBar("", true)}
+  <section class="card"><header><h2>สรุปตาม ZONE / GATE</h2></header>${zoneCards(groups)}</section>
+  <section class="card" style="margin-top:14px"><header><h2>ช่วงเวลาการใช้งาน</h2><span>${gantt ? "ชี้หรือแตะแท่งเพื่อดูเวลา" : "ไทม์ไลน์แสดงเมื่อเลือกไม่เกิน 7 วัน"}</span></header>
+  ${gantt && stations.length ? `<div class="tl"><div class="tl-in"><div class="tl-row"><span></span><div class="axis">${ticks.map(([x, t]) => `<span style="left:${x}%">${t}</span>`).join("")}</div><span>ชม.</span></div>
+  ${names.map(g => `<h3>${esc(g)}</h3>${stations.filter(s => group(s, S.terminal) === g).sort().map(s => `<div class="tl-row reveal" style="--i:${Math.min(i++, 14)}"><button data-st="${esc(s)}">${esc(s.replace(S.terminal + "R1", ""))}</button><div class="tl-track">${lines.map(x => `<u style="left:${x}%"></u>`).join("")}${(byStation[s] || []).map(bar).join("")}</div><span>${hm(inRange(byStation[s] || []))}</span></div>`).join("")}`).join("")}</div></div>` : gantt ? '<p class="empty">ไม่มีการใช้งานในช่วงนี้</p>' : ""}
+  </section>
+  <section class="card" style="margin-top:14px"><header><h2>รายเครื่อง</h2><span>เลือกชื่อเครื่องเพื่อดูรายการ (ชม. นับตาม Session ที่เริ่มในช่วง)</span></header><div class="tw"><table><thead><tr><th>เครื่อง</th><th>กลุ่ม</th><th>สายการบิน</th><th class="r">ชม.</th><th class="r">Session</th><th class="r">บัตร</th><th class="r">กระเป๋า</th></tr></thead>
+  <tbody>${d.stations.map(s => `<tr><td><button class="btn" data-st="${esc(s.station)}">${esc(s.station)}</button></td><td>${esc(group(s.station, S.terminal))}</td><td><div class="logos">${s.clients.map(logo).join("")}</div></td><td class="r">${hm(s.mins)}</td><td class="r">${n0(s.n)}</td><td class="r">${n0(s.bp + s.gate)}</td><td class="r">${n0(s.bag)}</td></tr>`).join("") || '<tr><td colspan="7" class="empty">ไม่มีข้อมูล</td></tr>'}</tbody></table></div></section>
+  <dialog id="dlg"></dialog>`;
+  bindBar(el);
+  $$("[data-st]", el).forEach(b => b.onclick = async () => {
+    try {
+      const list = await q(db.from("sessions").select("*").eq("station", b.dataset.st).eq("is_dup", false).gte("start_at", S.from).lt("start_at", addDays(S.to, 1)).order("start_at").limit(500));
+      const dlg = $("#dlg");
+      dlg.innerHTML = `<h2>${esc(b.dataset.st)}</h2><small>${list.length === 500 ? "แสดง 500 รายการแรก" : list.length + " รายการ"}</small><div class="tw"><table><thead><tr><th>สายการบิน</th><th>เริ่ม</th><th>สิ้นสุด</th><th class="r">ชม.</th><th class="r">บัตร</th></tr></thead><tbody>${list.map(r => `<tr><td>${logo(r.client)} ${esc(r.client)}</td><td>${clock(r.start_at)}</td><td>${r.end_at ? clock(r.end_at) : "-"}</td><td class="r">${hm(r.dur_min)}</td><td class="r">${r.bp + r.gate}</td></tr>`).join("")}</tbody></table></div><form method="dialog"><button class="btn">ปิด</button></form>`;
+      dlg.showModal();
+    } catch (e) { toast(e.message, true); }
+  });
+  $("#csv").onclick = () => download(`counters_${S.terminal}_${S.from}_${S.to}.csv`, [["Station", "Group", "Airlines", "Minutes", "Sessions", "Boarding", "Bags"], ...d.stations.map(s => [s.station, group(s.station, S.terminal), s.clients.join(" "), s.mins, s.n, s.bp + s.gate, s.bag])]);
+}
+
+// ---------------------------------------------------------------- เปรียบเทียบ
+const CMP = { x: "ym", s: "air", m: "bp", g: "stack", from: "", to: "" };
+const DIM = { ym: "ปี-เดือน", mon: "เดือน", year: "ปี", air: "สายการบิน", term: "ท่าอากาศยาน", type: "ประเภทเครื่อง" };
+const MET = { bp: "เช็คอิน", gate: "ผ่านประตู", bag: "ป้ายกระเป๋า", n: "Session", mins: "นาทีใช้งาน", ocr: "OCR" };
+async function pageCompare(el, id) {
+  CMP.from ||= bounds.min; CMP.to ||= bounds.max;
+  const data = await rpc("compare", { ...filters(), p_from: CMP.from, p_to: CMP.to, p_x: CMP.x, p_s: CMP.s });
+  if (id !== seq) return;
+  const sum = (k) => data.reduce((o, r) => (o[r[k]] = (o[r[k]] || 0) + r[CMP.m], o), {});
+  const xt = sum("x"), st = sum("s"), time = ["ym", "mon", "year"].includes(CMP.x);
+  const xs = Object.keys(xt).sort((a, b) => time ? a.localeCompare(b) : xt[b] - xt[a]);
+  const ss = Object.keys(st).sort((a, b) => ["year", "mon"].includes(CMP.s) ? a.localeCompare(b) : st[b] - st[a]).slice(0, 12);
+  const val = (x, s) => data.find(r => r.x === x && r.s === s)?.[CMP.m] || 0;
+  const PAL = ["#1d5fe0", "#0b1f4d", "#38a3f5", "#8a95a8", "#d92d3a", "#6d8fd6", "#111827", "#9cc9f5", "#c4cad6", "#7f1d2b", "#2dd4bf", "#4b5563"];
+  const sel = (k, label, o) => `<div><label for="m-${k}">${label}</label><select id="m-${k}" data-c="${k}">${Object.entries(o).map(([v, t]) => `<option value="${v}"${CMP[k] === v ? " selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  const head = [DIM[CMP.s] || MET[CMP.m], ...xs, "รวม"], body = ss.map(s => [s || MET[CMP.m], ...xs.map(x => val(x, s)), st[s]]);
+  el.innerHTML = `<div class="head"><h1>เปรียบเทียบ</h1><button class="btn" id="csv">ส่งออก CSV</button></div>
+  <div class="bar">${sel("m", "ตัวชี้วัด", MET)}${sel("x", "แกน X", DIM)}${sel("s", "แยกชุดตาม", { "": "ไม่แยก", year: "ปี", mon: "เดือน", air: "สายการบิน", term: "ท่าอากาศยาน", type: "ประเภทเครื่อง" })}${sel("g", "กราฟ", { stack: "แท่งซ้อน", bar: "แท่งเทียบ", line: "เส้น" })}
+  <div><label for="cf">ตั้งแต่</label><input type="date" id="cf" data-c="from" value="${CMP.from}"></div><div><label for="ct">ถึง</label><input type="date" id="ct" data-c="to" value="${CMP.to}"></div></div>
+  <section class="card"><div class="chart" style="height:400px"><canvas id="cc" role="img" aria-label="กราฟเปรียบเทียบ"></canvas></div></section>
+  <section class="card" style="margin-top:14px"><div class="tw"><table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${body.map(r => `<tr>${r.map((c, i) => `<td${i ? ' class="r"' : ""}>${i ? n0(c) : esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>`;
+  $$("[data-c]", el).forEach(i => i.onchange = () => { CMP[i.dataset.c] = i.value; route(); });
+  $("#csv").onclick = () => download("compare.csv", [head, ...body]);
+  chart($("#cc"), CMP.g === "line" ? "line" : "bar", xs, ss.map((s, i) => ({ label: s || MET[CMP.m], data: xs.map(x => val(x, s)), backgroundColor: PAL[i], borderColor: PAL[i], tension: .25 })), { stack: CMP.g === "stack" });
+}
+
+// ---------------------------------------------------------------- นำเข้า / ส่งออก (แอดมิน)
+async function pageImport(el) {
+  el.innerHTML = `<div class="head"><div><h1>นำเข้า / ส่งออกข้อมูล</h1><small>ไฟล์รายเดือน &lt;Mon&gt;_&lt;YYYY&gt;_Session และ _WorkStation (.xls / .xlsx) เลือกหลายไฟล์พร้อมกันได้</small></div></div>
+  <label class="drop" id="drop"><b>ลากไฟล์มาวาง หรือแตะเพื่อเลือก</b><input type="file" id="files" accept=".xls,.xlsx" multiple hidden></label>
+  <div style="margin-top:10px"><button class="btn primary" id="all" hidden>นำเข้าทุกไฟล์ที่รออยู่</button></div>
+  <div id="queue"></div>
+  <section class="card" style="margin-top:14px"><header><h2>ส่งออกไฟล์ All (รูปแบบเดียวกับ build.py)</h2></header><div class="bar" style="margin:0">
+   <div><label for="ef">ตั้งแต่เดือน</label><input type="month" id="ef" value="${bounds.max?.slice(0, 7) || ""}"></div><div><label for="et">ถึงเดือน</label><input type="month" id="et" value="${bounds.max?.slice(0, 7) || ""}"></div>
+   <button class="btn" data-x="sessions">All_Session.xlsx</button><button class="btn" data-x="workstations">All_WorkStation.xlsx</button></div></section>`;
+  $("#all").onclick = async e => {
+    e.target.disabled = true;
+    for (const b of $$("#queue .btn.primary:not(:disabled)")) await b.onclick();
+    e.target.disabled = false;
+  };
+  const drop = $("#drop");
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); readFiles(e.dataTransfer.files); };
+  $("#files").onchange = e => { readFiles(e.target.files); e.target.value = ""; };
+  $$("[data-x]", el).forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await exportAll(b.dataset.x, $("#ef").value, $("#et").value); } catch (e) { toast(e.message, true); }
+    b.disabled = false;
+  });
+}
+async function readFiles(files) {
+  for (const f of [...files]) {   // คัดลอกก่อน: FileList จะว่างเมื่อล้างค่า input
+    const card = document.createElement("section"); card.className = "card reveal"; card.style.marginTop = "14px";
+    card.innerHTML = `<span class="spin"></span> กำลังอ่าน ${esc(f.name)}`; $("#queue").append(card);
+    await new Promise(r => setTimeout(r, 30));
+    try {
+      const wb = XLSX.read(await f.arrayBuffer());
+      const p = Core.parseFile(f.name, XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: null, raw: true }));
+      const table = p.kind === "session" ? "sessions" : "workstations";
+      let old = db.from(table).select("id", { count: "exact", head: true });
+      old = p.range ? old.in("terminal", p.range.terminals).gte("start_at", p.range.from).lt("start_at", addDays(p.range.to, 1)) : old.eq("month", p.month || "");
+      const { count } = await old;
+      card.innerHTML = `<header><h2>${esc(f.name)}</h2><span class="tag">${p.kind === "session" ? "Session" : "WorkStation"}</span></header>
+      <p>${n0(p.rows.length)} แถว · ข้าม ${n0(p.skipped)} แถว${p.kind === "session" ? ` · ซ้ำ ${n0(p.dups)} แถว (เก็บไว้แต่ไม่นับ)` : ""}${count ? ` · <b style="color:var(--red)">จะแทนที่ข้อมูลเดิม${p.range ? "" : "เดือนนี้"} ${n0(count)} แถว</b>` : ""}${p.noCounts ? '<br><b style="color:var(--red)">ไฟล์นี้ไม่มียอดบัตร/กระเป๋า ยอดของช่วงที่แทนที่จะเป็น 0</b>' : ""}</p>
+      <div class="bar" style="margin:0">${p.range ? `<span>แทนที่เฉพาะ ${esc(p.range.terminals.join(", "))} วันที่ ${p.range.from}${p.range.to !== p.range.from ? " ถึง " + p.range.to : ""}</span>` : `<div><label>เดือนของข้อมูล</label><input type="month" value="${p.month || ""}"></div>`}<button class="btn primary">นำเข้า</button></div>`;
+      const btn = $("button", card);
+      $("#all").hidden = false;
+      btn.onclick = async () => {
+        const month = p.range ? null : $("input", card).value;
+        if (!p.range && !month) return toast("กรุณาเลือกเดือน", true);
+        btn.disabled = true; btn.textContent = "กำลังนำเข้า…";
+        try {
+          const n = p.range ? await rpc("import_range", { p_rows: p.rows }) : await rpc("import_month", { p_kind: p.kind, p_month: month, p_rows: p.rows });
+          btn.textContent = `สำเร็จ ${n0(n)} แถว`; toast(`นำเข้า ${f.name} แล้ว`);
+          bounds = await rpc("data_bounds"); setMode(S.mode, bounds.max);
+        } catch (e) { btn.disabled = false; btn.textContent = "ลองอีกครั้ง"; toast(e.message, true); }
+      };
+    } catch (e) { card.innerHTML = `<b>${esc(f.name)}</b>: ${esc(e.message)}`; }
+  }
+}
+async function fetchAll(table, from, to) {
+  const out = [];
+  for (let i = 0; ; i += 1000) {
+    const page = await q(db.from(table).select("*").gte("month", from).lte("month", to).order("id").range(i, i + 999));
+    out.push(...page); if (page.length < 1000) return out;
+  }
+}
+async function exportAll(table, from, to) {
+  if (!from || !to || from > to) throw new Error("เลือกช่วงเดือนให้ถูกต้อง");
+  toast("กำลังดึงข้อมูล…");
+  const rows = await fetchAll(table, from, to);
+  if (!rows.length) throw new Error("ไม่มีข้อมูลในช่วงนี้");
+  if (rows.length > 1048575) throw new Error("เกินจำนวนแถวของ Excel กรุณาแบ่งช่วงเดือน");
+  const base = r => ({ Month: r.month, Client: r.client, Terminal: r.terminal, Zone: r.zone, Station: r.station, "Workstations type": r.wtype });
+  let out;
+  if (table === "sessions") {
+    const t = s => s ? s.replace("T", " ") : "";
+    out = rows.map(r => ({ ...base(r), "Connection date": t(r.start_at), "Connection time": t(r.start_at), "Disconnection time": t(r.end_at), "Connection duration (min)": r.dur_min, ...Object.fromEntries(Object.entries(Core.NUMS).map(([k, h]) => [h, r[k]])), Is_Duplicate: r.is_dup }));
+  } else {
+    const key = r => [r.month, r.terminal, r.station, r.client, r.wtype].join("|"), cnt = {};
+    (await fetchAll("sessions", from, to)).forEach(r => cnt[key(r)] = (cnt[key(r)] || 0) + 1);
+    out = rows.map(r => {
+      const e = Object.entries({ ...base(r), ...Object.fromEntries(Object.entries(Core.WNUMS).map(([k, h]) => [h, r[k]])) });
+      e.splice(15, 0, ["Session Station", cnt[key(r)] || 0]);          // คอลัมน์ P
+      return Object.fromEntries(e);
+    });
+  }
+  const wb = XLSX.utils.book_new(), name = table === "sessions" ? "Session" : "WorkStation";
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), name);
+  XLSX.writeFile(wb, `All_${name}.xlsx`, { compression: true });
+}
+
+// ---------------------------------------------------------------- แก้ไขข้อมูล (แอดมิน)
+const num = l => [l, "number"];
+const SCHEMA = {
+  sessions: { title: "Session", pk: "id", cols: { month: ["เดือน (YYYY-MM)"], client: ["สายการบิน"], terminal: ["ท่า"], zone: ["Zone"], station: ["เครื่อง"], wtype: ["ประเภท"], start_at: ["เริ่ม", "datetime-local"], end_at: ["สิ้นสุด", "datetime-local"], dur_min: num("นาที"), bp: num("BP"), gate: num("Gate"), bag: num("Bag"), chars: num("Chars"), ocr: num("OCR"), is_dup: ["แถวซ้ำ", "checkbox"] }, order: "start_at" },
+  workstations: { title: "WorkStation", pk: "id", cols: { month: ["เดือน (YYYY-MM)"], client: ["สายการบิน"], terminal: ["ท่า"], zone: ["Zone"], station: ["เครื่อง"], wtype: ["ประเภท"], dur_min: num("นาที"), dur_hr: num("ชม."), bp: num("BP"), gate: num("Gate"), bag: num("Bag"), chars: num("Chars"), ocr: num("OCR") }, order: "month" },
+  airlines: { title: "สายการบิน / โลโก้", pk: "code", cols: { code: ["รหัส"], name: ["ชื่อ"], color: ["สี", "color"], logo_url: ["URL โลโก้"] }, order: "code" }
+};
+const E = { table: "sessions", page: 0, station: "", month: "" };
+async function pageEdit(el, id) {
+  const sc = SCHEMA[E.table], PER = 50;
+  let query = db.from(E.table).select("*", { count: "exact" }).order(sc.order, { ascending: E.table !== "sessions" }).order(sc.pk).range(E.page * PER, E.page * PER + PER - 1);
+  if (E.table !== "airlines") {
+    if (E.station) query = query.ilike("station", `%${E.station}%`);
+    if (E.month) query = query.eq("month", E.month);
+  }
+  const { data, count, error } = await query;
+  if (error) throw new Error(error.message);
+  if (id !== seq) return;
+  const cols = Object.entries(sc.cols);
+  const cell = (r, k) => k === "logo_url" || k === "code" ? (k === "code" ? logo(r.code) + " " + esc(r.code) : esc((r[k] || "อัตโนมัติ").slice(0, 40))) : esc(String(r[k] ?? "").replace("T", " "));
+  el.innerHTML = `<div class="head"><h1>แก้ไขข้อมูล</h1><button class="btn primary" id="add">+ เพิ่มรายการ</button></div>
+  <div class="bar"><div class="seg">${Object.entries(SCHEMA).map(([k, s]) => `<button data-t="${k}" class="${E.table === k ? "on" : ""}">${s.title}</button>`).join("")}</div>
+  ${E.table === "airlines" ? "" : `<div><label for="es">ค้นหาเครื่อง</label><input id="es" value="${esc(E.station)}" placeholder="เช่น CKA04"></div><div><label for="em">เดือน</label><input id="em" type="month" value="${E.month}"></div>`}</div>
+  <section class="card"><div class="tw"><table><thead><tr>${cols.map(([, c]) => `<th>${c[0]}</th>`).join("")}<th></th></tr></thead><tbody>
+  ${data.map((r, i) => `<tr>${cols.map(([k]) => `<td>${cell(r, k)}</td>`).join("")}<td><button class="btn" data-e="${i}">แก้ไข</button> <button class="btn danger" data-d="${i}">ลบ</button></td></tr>`).join("") || `<tr><td colspan="${cols.length + 1}" class="empty">ไม่พบรายการ</td></tr>`}</tbody></table></div>
+  <div class="head" style="margin:10px 0 0"><small>${n0(count)} รายการ · หน้า ${E.page + 1}/${Math.max(1, Math.ceil(count / PER))}</small><div><button class="btn" id="pv"${E.page ? "" : " disabled"}>ก่อนหน้า</button> <button class="btn" id="nx"${(E.page + 1) * PER < count ? "" : " disabled"}>ถัดไป</button></div></div></section><dialog id="dlg"></dialog>`;
+  $$("[data-t]", el).forEach(b => b.onclick = () => { E.table = b.dataset.t; E.page = 0; route(); });
+  if ($("#es")) { $("#es").onchange = e => { E.station = e.target.value.trim(); E.page = 0; route(); }; $("#em").onchange = e => { E.month = e.target.value; E.page = 0; route(); }; }
+  $("#pv").onclick = () => { E.page--; route(); }; $("#nx").onclick = () => { E.page++; route(); };
+  const after = async msg => { toast(msg); bounds = await rpc("data_bounds"); await loadAirlines(); route(); };
+  $$("[data-d]", el).forEach(b => b.onclick = async () => {
+    const r = data[b.dataset.d];
+    if (!confirm(`ลบ ${r.station || r.code} ? (กู้คืนไม่ได้)`)) return;
+    try { await q(db.from(E.table).delete().eq(sc.pk, r[sc.pk])); await after("ลบแล้ว"); } catch (e) { toast(e.message, true); }
+  });
+  const form = r => {
+    const dlg = $("#dlg"), isNew = !r; r ||= {};
+    dlg.innerHTML = `<form><h2>${isNew ? "เพิ่ม" : "แก้ไข"} ${sc.title}</h2><div class="form">${cols.map(([k, [label, type = "text"]]) => `<div><label for="x-${k}">${label}</label><input id="x-${k}" name="${k}" type="${type}" ${type === "checkbox" ? (r[k] ? "checked" : "") : `value="${esc(type === "datetime-local" ? String(r[k] || "").replace(" ", "T").slice(0, 19) : r[k] ?? (type === "number" ? 0 : type === "color" ? "#2563eb" : ""))}"`} ${["station", "month", "start_at", "code"].includes(k) ? "required" : ""} ${k === "month" ? 'pattern="\\d{4}-\\d{2}"' : ""} ${type === "datetime-local" ? 'step="1"' : ""}></div>`).join("")}
+    ${E.table === "airlines" ? '<div><label for="up">อัปโหลดโลโก้ (ไม่เกิน 500 KB)</label><input id="up" type="file" accept="image/png,image/jpeg,image/webp"></div>' : ""}</div>
+    <button class="btn primary">บันทึก</button> <button type="button" class="btn" id="cancel">ยกเลิก</button></form>`;
+    dlg.showModal(); $("#cancel").onclick = () => dlg.close();
+    $("form", dlg).onsubmit = async ev => {
+      ev.preventDefault();
+      const o = {};
+      cols.forEach(([k, [, type]]) => { const i = ev.target.elements[k]; o[k] = type === "checkbox" ? i.checked : type === "number" ? Number(i.value) || 0 : i.value.trim() || null; });
+      try {
+        const file = $("#up")?.files[0];
+        if (file) {
+          if (file.size > 512000) throw new Error("ไฟล์โลโก้ใหญ่เกิน 500 KB");
+          const path = `${o.code}-${Date.now()}.${file.type.split("/")[1]}`;
+          await q(db.storage.from("logos").upload(path, file));
+          o.logo_url = db.storage.from("logos").getPublicUrl(path).data.publicUrl;
+        }
+        await q(isNew ? db.from(E.table).insert(o) : db.from(E.table).update(o).eq(sc.pk, r[sc.pk]));
+        dlg.close(); await after("บันทึกแล้ว");
+      } catch (e) { toast(e.message, true); }
+    };
+  };
+  $$("[data-e]", el).forEach(b => b.onclick = () => form(data[b.dataset.e]));
+  $("#add").onclick = () => form();
+}
+
+// ---------------------------------------------------------------- สมาชิก
+async function pageMembers(el, id) {
+  const list = me.role === "admin" ? await q(db.from("profiles").select("*").order("created_at")) : [];
+  if (id !== seq) return;
+  const R = { pending: "รออนุมัติ / ระงับ", member: "สมาชิก", admin: "แอดมิน" };
+  el.innerHTML = `<div class="head"><h1>สมาชิก</h1></div>
+  <section class="card reveal"><h2>${esc(me.full_name || me.email)}</h2><p>${esc(me.email)} <span class="tag ${me.role}">${R[me.role]}</span></p>
+  <form class="bar" id="pwf" style="margin:0"><div><label for="np">รหัสผ่านใหม่</label><input id="np" type="password" minlength="8" required autocomplete="new-password"></div><button class="btn">เปลี่ยนรหัสผ่าน</button><button type="button" class="btn" id="thm2">โหมดมืด/สว่าง</button><button type="button" class="btn danger" id="out2">ออกจากระบบ</button></form></section>
+  ${me.role === "admin" ? `<section class="card reveal" style="margin-top:14px;--i:1"><header><h2>จัดการสมาชิก (${list.length})</h2><span>เลือก “รออนุมัติ / ระงับ” เพื่อปิดการเข้าถึง</span></header><div class="tw"><table><thead><tr><th>ชื่อ</th><th>อีเมล</th><th>สมัครเมื่อ</th><th>สิทธิ์</th></tr></thead><tbody>
+  ${list.map(u => `<tr><td>${esc(u.full_name || "-")}</td><td>${esc(u.email)}</td><td>${esc(u.created_at.slice(0, 10))}</td><td>${u.id === me.id ? `<span class="tag admin">${R[u.role]} (คุณ)</span>` : `<select data-u="${u.id}" aria-label="สิทธิ์ของ ${esc(u.email)}">${Object.entries(R).map(([v, t]) => `<option value="${v}"${u.role === v ? " selected" : ""}>${t}</option>`).join("")}</select>`}</td></tr>`).join("")}</tbody></table></div></section>` : ""}`;
+  $("#thm2").onclick = toggleTheme; $("#out2").onclick = logout;
+  $("#pwf").onsubmit = async e => { e.preventDefault(); const { error } = await db.auth.updateUser({ password: $("#np").value }); toast(error ? error.message : "เปลี่ยนรหัสผ่านแล้ว", !!error); if (!error) e.target.reset(); };
+  $$("[data-u]", el).forEach(s => s.onchange = async () => {
+    try { await q(db.from("profiles").update({ role: s.value }).eq("id", s.dataset.u)); toast("อัปเดตสิทธิ์แล้ว"); } catch (e) { toast(e.message, true); route(); }
+  });
+}
+
+// ---------------------------------------------------------------- เริ่มต้น
+async function loadAirlines() { airlines = Object.fromEntries((await q(db.from("airlines").select("*"))).map(a => [a.code, a])); }
+async function start() {
+  const { data: { session } } = await db.auth.getSession();
+  if (!session) return authView();
+  try {
+    me = await q(db.from("profiles").select("*").eq("id", session.user.id).single());
+    if (me.role === "pending") {
+      $("#app").innerHTML = `<div class="auth"><div class="card"><h1>รอแอดมินอนุมัติ</h1><p>${esc(me.email)}</p><button class="btn primary" onclick="start()">ตรวจสอบอีกครั้ง</button><button class="btn" id="out">ออกจากระบบ</button></div></div>`;
+      $("#out").onclick = logout; return;
+    }
+    await loadAirlines();
+    bounds = await rpc("data_bounds");
+    shell();
+    if (!bounds.max) {
+      bounds.max = bounds.min = iso(new Date());
+      if (me.role === "admin") location.hash = "import";
+    }
+    if (!S.to) setMode("month", bounds.max);
+    route();
+  } catch (e) { $("#app").innerHTML = `<div class="boot">เชื่อมต่อไม่สำเร็จ: ${esc(e.message)}</div>`; }
+}
+document.addEventListener("pointerover", tipOn); document.addEventListener("focusin", tipOn);
+function tipOn(e) {
+  const t = e.target.closest?.("[data-tip]"), tip = $("#tip");
+  if (!t) { tip.hidden = true; return; }
+  tip.textContent = t.dataset.tip; tip.hidden = false;
+  const r = t.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(r.left, innerWidth - tip.offsetWidth - 8)) + "px";
+  tip.style.top = (r.top > tip.offsetHeight + 12 ? r.top - tip.offsetHeight - 8 : r.bottom + 8) + "px";
+}
+addEventListener("hashchange", route);
+if (!CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY) {
+  $("#app").innerHTML = '<div class="boot">ยังไม่ได้ตั้งค่า: กรอก SUPABASE_URL และ SUPABASE_ANON_KEY ในไฟล์ config.js (ดู README)</div>';
+} else {
+  db = supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+  start();
+}
