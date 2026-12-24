@@ -308,13 +308,17 @@ async function pageTimeline(el, id) {
   const draw = () => {
     const inKind = list.filter(r => !TL.kind || r.kind === TL.kind);
     const zs = zones.filter(z => inKind.some(r => r.zone === z));
-    if (TL.zone && !zs.includes(TL.zone)) TL.zone = "";
-    $("#tl-zones").innerHTML = ["", ...zs].map(z => chip("zone", z, esc(z || "ทุกโซน / เกต"))).join("");
+    // "GATE รวม" = ทุกเกตพร้อมกัน วางก่อนปุ่มเกตแรก (ต่อจากเช็คอิน)
+    const gz = zs.filter(z => inKind.some(r => r.zone === z && r.kind === "gate")), menu = ["", ...zs];
+    if (gz.length > 1) menu.splice(menu.indexOf(gz[0]), 0, "*gate");
+    if (TL.zone && !menu.includes(TL.zone)) TL.zone = "";
+    const inPick = r => !TL.zone || (TL.zone === "*gate" ? r.kind === "gate" : r.zone === TL.zone);
+    $("#tl-zones").innerHTML = menu.map(z => chip("zone", z, esc(z === "*gate" ? "GATE รวม" : z || "ทุกโซน / เกต"))).join("");
     $$("[data-zone]", el).forEach(b => { b.classList.toggle("on", b.dataset.zone === TL.zone); b.onclick = () => { TL.zone = b.dataset.zone; draw(); }; });
-    const inZone = inKind.filter(r => !TL.zone || r.zone === TL.zone), shown = inZone.filter(r => !TL.air.size || TL.air.has(r.client));
+    const inZone = inKind.filter(inPick), shown = inZone.filter(r => !TL.air.size || TL.air.has(r.client));
     $$("[data-kind]", el).forEach(b => b.classList.toggle("on", b.dataset.kind === TL.kind));
     $$("[data-air]", el).forEach(b => { const n = inZone.filter(r => r.client === b.dataset.air).length; b.hidden = !n; $("small", b).textContent = n; b.classList.toggle("on", TL.air.has(b.dataset.air)); b.setAttribute("aria-pressed", TL.air.has(b.dataset.air)); });
-    const keys = new Set(shown.map(r => r.station));
+    const keys = new Set(shown.map(r => r.station));   // แถวที่ต้องแสดง
     $$(".tl2-zone", el).forEach(z => {
       let any = false;
       $$("[data-s]", z).forEach(line => {
@@ -323,11 +327,11 @@ async function pageTimeline(el, id) {
         const on = keys.has(line.dataset.s);
         line.hidden = !on; any ||= on;
       });
-      z.hidden = !any || (TL.zone && z.dataset.z !== TL.zone) || !shown.some(r => r.zone === z.dataset.z);
+      z.hidden = !any || !shown.some(r => r.zone === z.dataset.z);
     });
     $("#tl-empty").hidden = shown.length > 0;
     $("#tl-sum").textContent = `${keys.size} เครื่อง · ${n0(shown.length)} รอบใช้งาน · ${new Set(shown.map(r => r.client)).size} สายการบิน`;
-    $("#tl-what").textContent = [TL.kind && (TL.kind === "gate" ? "เกต" : "เช็คอิน"), TL.zone, [...TL.air].join(" ")].filter(Boolean).map(x => " · " + x).join("");
+    $("#tl-what").textContent = [TL.kind && (TL.kind === "gate" ? "เกต" : "เช็คอิน"), TL.zone === "*gate" ? "GATE รวม" : TL.zone, [...TL.air].join(" ")].filter(Boolean).map(x => " · " + x).join("");
   };
   draw();
   $$("[data-kind]", el).forEach(b => b.onclick = () => { TL.kind = b.dataset.kind; draw(); });
