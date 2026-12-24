@@ -276,17 +276,22 @@ async function pageTimeline(el, id) {
   const span = Math.max(1, h1 - h0), pct = h => (h - h0) / span * 100;
   const clock = s => s.replace("T", " ").slice(11, 16), dmy = date.split("-").reverse().join("/");
   const ticks = Array.from({ length: span + 1 }, (_, i) => h0 + i);
-  const zones = [...new Set(list.map(r => r.zone))].sort((a, b) => a.localeCompare(b, "th", { numeric: true }));
+  const rank = z => ["ZONE A", "ZONE B", "GATE INTER", "GATE DOM", "GATE"].indexOf(z) + 1 || 9;
+  const zones = [...new Set(list.map(r => r.zone))].sort((a, b) => (term === "KBV" && rank(a) - rank(b)) || a.localeCompare(b, "th", { numeric: true }));
   const chip = (attr, v, label) => `<button class="tl-chip" data-${attr}="${esc(v)}">${label}</button>`;
 
   const bar = r => {
     const tip = `${r.client} ${airlines[r.client]?.name || ""}\n${r.station}\n${clock(r.start_at)} → ${clock(r.end_at)} (${hm(r.dur_min)} ชม.)\nบัตร ${r.bp + r.gate} · กระเป๋า ${r.bag}`;
     return `<button class="tl2-bar" data-c="${esc(r.client)}" style="left:${pct(r.a)}%;width:${pct(r.b) - pct(r.a)}%;top:${r.lane * 30 + 3}px;--c:${esc(color(r.client))}" data-tip="${esc(tip)}" aria-label="${esc(tip)}">${logo(r.client)}<span>${clock(r.start_at)}–${clock(r.end_at)}</span></button>`;
   };
+  const label = s => {
+    const g = term === "KBV" && /R1GT([A-Z])(\d+)$/.exec(s);
+    return g ? `Gate ${+g[2]} · GT${g[1]}` : s.replace(term === "KBV" ? "KBVR1CK" : term + "R1", "");
+  };
   const row = s => {
     const mine = list.filter(r => r.station === s).sort((x, y) => x.a - y.a), ends = [];
     mine.forEach(r => { let n = ends.findIndex(e => e <= r.a + 1 / 60); if (n < 0) n = ends.length; ends[n] = r.b; r.lane = n; });   // เวลาซ้อนกันขึ้นแถวใหม่
-    return `<div class="tl2-row" data-s="${esc(s)}"><b>${esc(s.replace(term + "R1", ""))}</b><div class="tl2-track" style="height:${ends.length * 30 + 4}px;--step:${100 / span}%">${mine.map(bar).join("")}</div></div>`;
+    return `<div class="tl2-row" data-s="${esc(s)}"><b>${esc(label(s))}</b><div class="tl2-track" style="height:${ends.length * 30 + 4}px;--step:${100 / span}%">${mine.map(bar).join("")}</div></div>`;
   };
   el.innerHTML = `<div class="head"><div><h1>ไทม์ไลน์การใช้งาน</h1><small>${esc(term)} ${TN[term] || ""} · วันที่ ${dmy}<span id="tl-what"></span></small></div><button class="btn" id="pdf">ส่งออก PDF</button></div>
   <div class="bar">
@@ -300,7 +305,7 @@ async function pageTimeline(el, id) {
   <p class="tl-sum" id="tl-sum"></p>
   <section class="card tl2"><div class="tl2-in" style="--zoom:${TL.zoom}">
     <div class="tl2-row tl2-axis"><b>เครื่อง</b><div>${ticks.map(h => `<span style="left:${pct(h)}%">${String(h % 24).padStart(2, "0")}:00</span>`).join("")}</div></div>
-    ${zones.map(z => `<div class="tl2-zone" data-z="${esc(z)}"><h3>${esc(z)}</h3>${[...new Set(list.filter(r => r.zone === z).map(r => r.station))].sort().map(row).join("")}</div>`).join("")}
+    ${zones.map(z => `<div class="tl2-zone" data-z="${esc(z)}"><h3>${esc(z)}</h3>${[...new Set(list.filter(r => r.zone === z).map(r => r.station))].sort((a, b) => label(a).localeCompare(label(b), "th", { numeric: true })).map(row).join("")}</div>`).join("")}
     <p class="empty" id="tl-empty" hidden>ไม่มีการใช้งานตามที่เลือก ลองเปลี่ยนวันที่หรือตัวกรอง</p>
   </div></section>`;
 
@@ -341,12 +346,124 @@ async function pageTimeline(el, id) {
   $("#tl-term").onchange = e => { S.terminal = e.target.value; S.client = ""; route(); };
   $("#tl-zoom").oninput = e => { TL.zoom = +e.target.value; $(".tl2-in").style.setProperty("--zoom", TL.zoom); };
   $("#pdf").onclick = async () => {
+    if (term === "KBV") return printKbv(list.filter(r => r.start_at.startsWith(date) && (!TL.air.size || TL.air.has(r.client))), date);
     const imgs = $$("img", el); imgs.forEach(i => i.loading = "eager");
     await Promise.race([Promise.all(imgs.map(i => i.decode().catch(() => {}))), new Promise(r => setTimeout(r, 3000))]);
     const title = document.title; document.title = `Timeline_${term}_${date}`;
     addEventListener("afterprint", () => document.title = title, { once: true });
     print();
   };
+}
+
+// ---------------------------------------------------------------- PDF กระบี่: ZONE A, ZONE B, Gate (หน้าละแผ่น A4 แนวนอน)
+const KBV_CSS = `:host{display:block;font-family:"Sarabun","Noto Sans Thai",system-ui,sans-serif;color:#1f2937;background:#fff;text-align:left;line-height:normal}
+*{box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;justify-content:center;height:22px;width:54px;background:#fff;border-radius:5px;overflow:hidden;flex:none}
+.chip img{max-width:48px;max-height:18px}
+.chip.txt{color:#fff;font-weight:700;font-size:12px}
+.pg{color:#1f2937;font-size:12px}
+.title{text-align:center;padding:4px 0 8px;border-bottom:2px solid #475569;margin-bottom:4px}.title h2{margin:0;font-size:24px}.title div{color:#475569;font-size:15px}
+.r{display:flex;border-bottom:1px solid #d1d5db;break-inside:avoid}.r .n{width:76px;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;border-right:1px solid #9ca3af}
+.axis .n{font-size:11px;color:#475569}.t{position:relative;flex:none}.t i{position:absolute;top:0;bottom:0;border-left:1px solid #eceef1}.t i.p{border-left:1px dashed #9ca3af}
+.per,.hr{position:absolute;top:2px;font-weight:700;color:#475569;text-align:center}.per{border-left:1px dashed #9ca3af}.hr{transform:translateX(-50%)}
+.zone{background:#f1f5f9;font-weight:700;font-size:13px;padding:4px 10px;border-bottom:1px solid #d1d5db}
+.c{position:absolute;height:38px;border:1px solid;border-radius:3px;overflow:hidden;text-align:center;line-height:1.15;padding-top:5px;white-space:nowrap}
+.c em{display:block;margin-top:-3px;font-style:normal;font-weight:700;font-size:9.5px;line-height:10.5px;letter-spacing:-.02em;color:#111}
+.hit{position:absolute;top:0;background:repeating-linear-gradient(45deg,rgba(220,38,38,.28) 0 3px,rgba(220,38,38,.08) 3px 7px);border:solid #dc2626;border-width:0 2px;z-index:2}
+.near{position:absolute;top:0;background:#f59e0b55;border-left:2px dashed #b45309;z-index:2}
+.r .n.bad{background:#fee2e2;color:#991b1b}.lg{display:inline-block;position:static;width:22px;height:11px;vertical-align:middle}
+.c u{position:absolute;top:0;height:4px}.c b{display:block;font-size:12px;color:#111}.c span{display:flex;gap:4px;justify-content:center;align-items:center;font-size:10px;color:#374151}.c .chip{height:13px;width:36px}.c .chip img{max-height:11px;max-width:32px}.c .chip.txt{display:none}
+.keys{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;padding:8px 6px 0;max-width:1480px}.k{display:inline-flex;align-items:center;gap:5px}.k .chip{border:1px solid #cbd5e1}.k i{width:26px;height:14px;border:1px solid #94a3b8;border-radius:3px}.k small,.note{color:#5b6b8c}
+.c .chip{height:15px;width:52px;background:transparent}.c .chip img{max-height:15px;max-width:50px}.c span{margin-top:1px}
+.r:not(.axis):nth-child(even){background:#f7f9fc}.t i{border-color:#f0f2f5}.t i.p{border-color:#cbd5e1}
+.c em+span .chip{width:24px;height:12px}.c em+span .chip img{max-width:23px;max-height:12px}.c em+span{margin-top:0;gap:2px;line-height:11px}
+.c.s2 .chip{width:17px!important;height:10px}.c.s2 .chip img{max-width:17px!important;max-height:10px}.c.s2 em+span{gap:0;font-size:8px}.c.s2>.chip{width:100%!important}.note .chip{width:36px;height:13px;vertical-align:middle}.note .chip img{max-width:34px;max-height:12px}
+.r .n>span{flex:1;text-align:center;font-size:14px}.r .n:has(.gts){width:104px}.gts{position:relative;width:36px;flex:none;border-left:1px solid #d1d5db;align-self:flex-start}.gts i{position:absolute;left:0;right:0;text-align:center;font-style:normal;font-size:11px;color:#475569}.split{position:absolute;left:0;right:0;border-top:1px dashed #cbd5e1}
+.r.axis .n{width:76px}
+.title h2,.title div{color:#111827}
+.pg{width:max-content;margin:0 auto;background:#fff;break-after:page}.pg:last-child{break-after:auto}`;
+const KBV_PERIODS = [[0, 5, "กลางคืน"], [5, 11, "เช้า"], [11, 13, "กลางวัน"], [13, 17, "บ่าย"], [17, 21, "เย็น"], [21, 29, "กลางคืน"]];
+const KBV_NOEQ = new Set([2, 5, 9, 13]);   // เกตที่ไม่ได้ติดตั้งอุปกรณ์ (แก้เลขตรงนี้ได้)
+
+function kbvSheet(type, title, unit, date, l, gates) {
+  if (!l.length) return "";
+  const pad = n => String(n).padStart(2, "0"), clock = m => pad(Math.floor(m / 60) % 24) + ":" + pad(m % 60);
+  const sub = x => (/GT([A-Z])\d+$/.exec(x.station) || [])[1] || "";
+  const from = Math.min(300, ...l.map(x => Math.floor(x.m0 / 60) * 60)), to = Math.max(1380, ...l.map(x => Math.ceil(x.m1 / 60) * 60));
+  const NAME = type === 2 ? 104 : 76, W = type === 2 ? 1850 : 1324, px = W / (to - from), X = m => (m - from) * px;
+  const chip = c => `<span class="chip" title="${esc(airlines[c]?.name || c)}" data-c="${esc(c)}" style="--c:${esc(color(c))}"><img src="${esc(airlines[c]?.logo_url || `https://images.kiwi.com/airlines/64/${encodeURIComponent(c)}.png`)}" alt="${esc(c)}"></span>`;
+  const rows = new Map();
+  if (type === 2) gates.forEach(n => rows.set(n, []));
+  l.forEach(x => { const k = type === 2 ? +(/GT[A-Z](\d+)$/.exec(x.station) || [])[1] : x.station.replace("KBVR1CK", ""); if (!rows.has(k)) rows.set(k, []); rows.get(k).push(x); });
+  const hasA = new Set(l.filter(x => sub(x) === "A").map(x => +x.station.replace(/.*GTA/, "")));
+  const hours = []; for (let h = from / 60; h <= to / 60; h++) hours.push(h);
+  const grid = hours.map(h => `<i class="${KBV_PERIODS.some(p => p[0] === h % 24) ? "p" : ""}" style="left:${X(h * 60)}px"></i>`).join("");
+  const head = `<div class="r axis"><div class="n" style="width:${NAME}px">ช่วงเวลา</div><div class="t" style="width:${W}px;height:22px">${KBV_PERIODS.map(p => { const a = Math.max(from, p[0] * 60), b = Math.min(to, p[1] * 60); return b - a >= 60 ? `<span class="per" style="left:${X(a)}px;width:${(b - a) * px}px">${p[2]}</span>` : ""; }).join("")}</div></div><div class="r axis"><div class="n" style="width:${NAME}px">${unit}</div><div class="t" style="width:${W}px;height:20px">${hours.map((h, i) => `<span class="hr" style="left:${X(h * 60) + (i ? 0 : 18) - (h * 60 === to ? 18 : 0)}px">${clock(h * 60)}</span>`).join("")}</div></div>`;
+  let body = "", last = ""; const notes = [];
+  [...rows].sort((a, b) => String(a[0]).localeCompare(String(b[0]), "th", { numeric: true })).forEach(([k, v]) => {
+    const zone = type === 2 ? (k < 8 ? "Gate Inter (เกต 1–7)" : "Gate Dom (เกต 8–14)") : "Zone " + String(k)[0];
+    if (zone !== last) { last = zone; body += `<div class="zone">${zone}</div>`; }
+    const items = v.map(x => ({ ...x })).sort((a, b) => a.m0 - b.m0), name = type === 2 ? "Gate " + k : k;
+    // เกตแยกแถว GTA / GTP
+    const subs = type !== 2 ? [""] : KBV_NOEQ.has(k) ? (v.length ? [...new Set(v.map(sub))].sort() : [""]) : [...new Set([...(hasA.has(k) ? ["A"] : []), "P", ...v.map(sub)])];
+    const hit = [], near = [], tags = []; let base = 0;
+    subs.forEach(u => {
+      const ends = []; let prev = null; tags.push([u, base]);
+      items.filter(x => !u || sub(x) === u).forEach(x => {
+        let i = ends.findIndex(e => e <= x.m0); if (i < 0) i = ends.length;
+        if (prev !== null && x.m0 >= prev && x.m0 - prev <= 5) near.push([prev, x.m0, base + i]);
+        prev = Math.max(prev || 0, x.m1); ends[i] = Math.max(x.m1, x.m0 + 1); x.ln = base + i;
+      });
+      base += Math.max(1, ends.length);
+    });
+    // ชนกัน = เครื่องเดียวกันเวลาซ้อน หรือคนละสายการบินใช้เกตเดียวกันพร้อมกัน
+    items.forEach((x, j) => items.slice(j + 1).forEach(y => { const s = Math.max(x.m0, y.m0), e = Math.min(x.m1, y.m1); if (e > s && (type !== 2 || sub(x) === sub(y) || x.client !== y.client)) hit.push([s, e]); }));
+    const clash = []; hit.sort((a, b) => a[0] - b[0]).forEach(([s, e]) => { const p = clash[clash.length - 1]; if (p && s <= p[1]) p[1] = Math.max(p[1], e); else clash.push([s, e]); });
+    let cards = "";
+    items.forEach((x, idx) => {
+      const bx = X(x.m0), bw = Math.max(3, (x.m1 - x.m0) * px), nx = items.find((y, j) => j > idx && y.ln === x.ln);
+      const cw = Math.max(bw, Math.min(80, (nx ? X(nx.m0) : W) - bx)) - 1, c = esc(color(x.client)), code = esc(x.client), t0 = clock(x.m0), t1 = clock(x.m1);
+      let txt;
+      if (cw >= 72) txt = `<b>${t0}–${t1}</b><span>${chip(x.client)}${code}</span>`;
+      else if (cw >= 29) txt = `<em>${t0}<br>${t1}</em><span>${chip(x.client)}${code}</span>`;
+      else { notes.push(`${esc(name)} ${t0}–${t1} ${chip(x.client)} ${code}`); txt = `<em>${notes.length}</em>${chip(x.client)}`; }
+      cards += `<div class="c${cw < 44 ? " s2" : cw < 72 ? " s1" : ""}" style="left:${bx}px;top:${3 + x.ln * 41}px;width:${cw}px;background:linear-gradient(90deg,${c}24 ${bw}px,#fff ${bw}px);border-color:${c}88;border-left:3px solid ${c}"><u style="left:0;width:${bw}px;background:${c}"></u>${txt}</div>`;
+    });
+    const off = type === 2 && KBV_NOEQ.has(k), idle = off && !v.length, h = idle ? 20 : base * 41 + 1;
+    let marks = idle ? `<span class="offtxt">ไม่ได้ติดตั้งอุปกรณ์</span>` : "";
+    clash.forEach(([s, e]) => marks += `<div class="hit" style="left:${X(s)}px;width:${Math.max(3, X(e) - X(s))}px;height:${h}px"></div>`);
+    near.forEach(([s, e, ln]) => marks += `<div class="near" style="left:${X(s)}px;width:${Math.max(3, X(e) - X(s))}px;top:${ln * 41 + 2}px;height:40px"></div>`);
+    if (type === 2) tags.forEach(([, at]) => { if (at) marks += `<div class="split" style="top:${at * 41 + 1}px"></div>`; });
+    body += `<div class="r${off ? " off" : ""}"><div class="n${clash.length ? " bad" : ""}">${type === 2 ? `<span>${name}</span><div class="gts" style="height:${h}px">${tags.map(([u, at]) => u ? `<i style="top:${at * 41 + 12}px">GT${u}</i>` : "").join("")}</div>` : esc(name)}</div><div class="t" style="width:${W}px;height:${h + 2}px">${grid}${cards}${marks}</div></div>`;
+  });
+  const key = [...new Set(l.map(x => x.client))].sort().map(c => `<span class="k">${chip(c)}<b>${esc(c)}</b>${esc(airlines[c]?.name === c ? "" : airlines[c]?.name || "")}</span>`).join("");
+  const when = new Date(date + "T00:00:00").toLocaleDateString("th-TH", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  return `<section class="pg" style="width:${NAME + W}px"><div class="title"><h2>${title}</h2><div>${when} · KBV</div></div>${head}${body}<div class="keys">${key}</div>${type === 2 ? `<div class="note"><b>GTA</b> = Gate Service · <b>GTP</b> = Gate Boarding</div>` : ""}${notes.length ? `<div class="note">ช่องแคบ: ${notes.map((n, i) => `<b>${i + 1}</b> = ${n}`).join(" · ")}</div>` : ""}<div class="note"><i class="lg hit"></i> ชนกัน · <i class="lg near"></i> ต่อกระชั้น (ห่างไม่เกิน 5 นาที)</div></section>`;
+}
+
+async function printKbv(rows, date) {
+  const t0 = Date.parse(date + "T00:00:00Z"), min = s => Math.floor((Date.parse(s.replace(" ", "T").slice(0, 19) + "Z") - t0) / 6e4);
+  const all = rows.map(r => ({ ...r, m0: min(r.start_at), m1: min(r.end_at) }));
+  const want = z => !TL.zone || (TL.zone === "*gate" ? z.startsWith("GATE") : TL.zone === z);
+  const pages = ["ZONE A", "ZONE B"].filter(z => TL.kind !== "gate" && want(z))
+    .map(z => kbvSheet(1, `ตารางการใช้เคาน์เตอร์ Check-in · ${z}`, "เคาน์เตอร์", date, all.filter(x => x.kind === "checkin" && x.zone === z)));
+  if (TL.kind !== "checkin") {
+    const gates = Array.from({ length: 14 }, (_, i) => i + 1).filter(n => want(n < 8 ? "GATE INTER" : "GATE DOM"));
+    pages.push(kbvSheet(2, "ตารางการใช้เกต (Gate)", "เกต", date, all.filter(x => x.kind === "gate" && x.zone !== "GATE" && want(x.zone)), gates));
+  }
+  if (!pages.join("")) return toast("ไม่มีข้อมูลสำหรับส่งออกตามตัวกรองนี้", true);
+  $("#ksheet")?.remove();
+  const host = document.body.appendChild(Object.assign(document.createElement("div"), { id: "ksheet" }));
+  const root = host.attachShadow({ mode: "open" });
+  root.innerHTML = `<style>${KBV_CSS}</style>${pages.join("")}`;
+  // โลโก้โหลดไม่ได้ = แสดงรหัสบนพื้นสีของสายการบิน
+  const imgs = [...root.querySelectorAll("img")];
+  await Promise.race([Promise.all(imgs.map(i => i.decode().catch(() => { const s = i.parentNode; s.classList.add("txt"); s.style.background = "var(--c)"; s.textContent = s.dataset.c; }))), new Promise(r => setTimeout(r, 4000))]);
+  root.querySelectorAll(".pg").forEach(p => p.style.zoom = Math.min(1050 / p.scrollWidth, 690 / p.offsetHeight));
+  const page = document.head.appendChild(Object.assign(document.createElement("style"), { textContent: "@page{size:A4 landscape;margin:6mm}" }));
+  const title = document.title; document.title = `Counter_Timeline_KBV_${date}`;
+  addEventListener("afterprint", () => { host.remove(); page.remove(); document.title = title; }, { once: true });
+  print();
 }
 
 // ---------------------------------------------------------------- เปรียบเทียบ

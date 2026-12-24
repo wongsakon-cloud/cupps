@@ -81,10 +81,12 @@
 
   const UBP_GATE = { 1: 1, 6: 1, 2: 2, 7: 2, 3: 3, 8: 3, 4: 4, 9: 4, 5: 5, 10: 5, 11: 5, 12: 5 };
   const short = s => s.replace(/^[A-Z]{3}R\d/, "");
+  // กระบี่: เกต 1–7 = Inter, 8–14 = Dom
+  function kbvGate(s) { const n = +(/GT[A-Z]?(\d+)/.exec(s) || [])[1]; return n >= 1 && n <= 7 ? "GATE INTER" : n >= 8 && n <= 14 ? "GATE DOM" : "GATE"; }
   function groupOf(station, terminal, partners = {}) {
     if (/BOB/.test(station)) return "Back Office";
     const gate = /R\dGT/.test(station);
-    if (terminal === "KBV") return /CKA/.test(station) ? "ZONE A" : /CKB/.test(station) ? "ZONE B" : gate ? "ประตูขึ้นเครื่อง" : "อื่น ๆ";
+    if (terminal === "KBV") return /CKA/.test(station) ? "ZONE A" : /CKB/.test(station) ? "ZONE B" : gate ? kbvGate(station) : "อื่น ๆ";
     if (!gate) return /R\dCK/.test(station) ? "เช็คอิน" : "อื่น ๆ";
     if (terminal === "UBP") { const g = UBP_GATE[parseInt(station.split("GT")[1], 10)]; if (g) return "GATE " + g; }
     const p = partners[station];
