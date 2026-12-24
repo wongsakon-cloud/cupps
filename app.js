@@ -288,10 +288,21 @@ async function pageTimeline(el, id) {
     const g = term === "KBV" && /R1GT([A-Z])(\d+)$/.exec(s);
     return g ? `Gate ${+g[2]} · GT${g[1]}` : s.replace(term === "KBV" ? "KBVR1CK" : term + "R1", "");
   };
+  // ชนกัน = เครื่องเดียวกันเวลาซ้อน หรือคนละสายการบินใช้เกตเดียวกันพร้อมกัน (สายเดียวกันใช้ GTA+GTP พร้อมกัน = ปกติ)
+  const hits = {};
+  if (term === "KBV") {
+    const gateOf = r => r.kind === "gate" ? (/GT[A-Z](\d+)$/.exec(r.station) || [])[1] : null, min = h => Math.floor(h * 60 + 0.001);
+    list.forEach((x, i) => list.slice(i + 1).forEach(y => {
+      if (x.station !== y.station && !(gateOf(x) && +gateOf(x) === +gateOf(y) && x.client !== y.client)) return;
+      const s = Math.max(min(x.a), min(y.a)), e = Math.min(min(x.b), min(y.b));
+      if (e > s) new Set([x.station, y.station]).forEach(k => (hits[k] ||= []).push([s / 60, e / 60]));
+    }));
+  }
+  const clash = s => (hits[s] || []).map(([a, b]) => `<i class="tl2-hit" style="left:${pct(a)}%;width:${pct(b) - pct(a)}%"></i>`).join("");
   const row = s => {
     const mine = list.filter(r => r.station === s).sort((x, y) => x.a - y.a), ends = [];
     mine.forEach(r => { let n = ends.findIndex(e => e <= r.a + 1 / 60); if (n < 0) n = ends.length; ends[n] = r.b; r.lane = n; });   // เวลาซ้อนกันขึ้นแถวใหม่
-    return `<div class="tl2-row" data-s="${esc(s)}"><b>${esc(label(s))}</b><div class="tl2-track" style="height:${ends.length * 30 + 4}px;--step:${100 / span}%">${mine.map(bar).join("")}</div></div>`;
+    return `<div class="tl2-row${hits[s] ? " bad" : ""}" data-s="${esc(s)}"><b>${esc(label(s))}</b><div class="tl2-track" style="height:${ends.length * 30 + 4}px;--step:${100 / span}%">${mine.map(bar).join("")}${clash(s)}</div></div>`;
   };
   el.innerHTML = `<div class="head"><div><h1>ไทม์ไลน์การใช้งาน</h1><small>${esc(term)} ${TN[term] || ""} · วันที่ ${dmy}<span id="tl-what"></span></small></div><button class="btn" id="pdf">ส่งออก PDF</button></div>
   <div class="bar">
@@ -302,7 +313,7 @@ async function pageTimeline(el, id) {
   </div>
   <div class="tl-chips" id="tl-zones"></div>
   <div class="tl-chips">${present.map(c => chip("air", c, `${logo(c)}<span>${esc(airlines[c]?.name || c)}</span><small></small>`)).join("")}</div>
-  <p class="tl-sum" id="tl-sum"></p>
+  <p class="tl-sum" id="tl-sum"></p>${Object.keys(hits).length ? `<p class="tl-sum"><i class="tl2-key"></i> ชนกัน: เครื่องเดียวกันเวลาซ้อน หรือคนละสายการบินใช้เกตเดียวกันพร้อมกัน</p>` : ""}
   <section class="card tl2"><div class="tl2-in" style="--zoom:${TL.zoom}">
     <div class="tl2-row tl2-axis"><b>เครื่อง</b><div>${ticks.map(h => `<span style="left:${pct(h)}%">${String(h % 24).padStart(2, "0")}:00</span>`).join("")}</div></div>
     ${zones.map(z => `<div class="tl2-zone" data-z="${esc(z)}"><h3>${esc(z)}</h3>${[...new Set(list.filter(r => r.zone === z).map(r => r.station))].sort((a, b) => label(a).localeCompare(label(b), "th", { numeric: true })).map(row).join("")}</div>`).join("")}

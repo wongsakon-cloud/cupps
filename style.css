@@ -146,8 +146,12 @@ dialog[open]{animation:rise .3s var(--ease)}dialog::backdrop{background:rgba(3,7
 }
 .tl2-bar{container-type:inline-size}
 @container (max-width:84px){.tl2-bar>span:last-child{display:none}}
-.tl2-axis span:first-child{transform:none}
+.tl2-axis span:first-child{transform:translateX(-25%)}
 
 /* แผ่นพิมพ์กระบี่ */
 #ksheet{position:absolute;left:-99999px;top:0;width:2000px}
 @media print{body:has(>#ksheet){background:#fff}body>#ksheet{position:static;width:auto}body:has(>#ksheet)>:not(#ksheet){display:none!important}}
+
+.tl2-hit{position:absolute;top:0;bottom:0;min-width:3px;z-index:2;pointer-events:none;border:solid #dc2626;border-width:0 2px;background:repeating-linear-gradient(45deg,rgba(220,38,38,.3) 0 3px,rgba(220,38,38,.08) 3px 7px)}
+.tl2-key{display:inline-block;width:18px;height:11px;vertical-align:-1px;background:repeating-linear-gradient(45deg,rgba(220,38,38,.6) 0 3px,rgba(220,38,38,.15) 3px 7px)}
+.tl2-row.bad>b{color:#dc2626}
